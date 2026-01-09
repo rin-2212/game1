@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Fireworks (Rocket) → Gifts</title>
+  <style>
+    html,body{margin:0;height:100%;background:#050612;overflow:hidden}
+    canvas{display:block}
+    .hud{
+      position:fixed;left:12px;top:10px;right:12px;
+      color:#e9ecff;font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,Arial;
+      text-shadow:0 1px 8px rgba(0,0,0,.6);
+      user-select:none;display:flex;gap:10px;justify-content:space-between;
+      pointer-events:none
+    }
+    .pill{
+      background:rgba(255,255,255,.08);
+      border:1px solid rgba(255,255,255,.12);
+      padding:8px 10px;border-radius:999px;
+      backdrop-filter: blur(6px);
+      white-space:nowrap
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hud">
+  <div class="pill">Click để bắn. Space: bật/tắt tự động.</div>
+  <div class="pill" id="stat">Gifts: 0</div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  const stat = document.getElementById("stat");
+
+  const DPR = Math.max(1, Math.min(2, devicePixelRatio || 1));
+  function resize(){
+    canvas.width = Math.floor(innerWidth * DPR);
+    canvas.height = Math.floor(innerHeight * DPR);
+    canvas.style.width = innerWidth + "px";
+    canvas.style.height = innerHeight + "px";
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+  }
+  addEventListener("resize", resize, {passive:true});
+  resize();
+
+  // ---------------- Utilities ----------------
+  const TAU = Math.PI*2;
+  const rand = (a,b)=>a+Math.random()*(b-a);
+  const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+  const lerp=(a,b,t)=>a+(b-a)*t;
+  const hsla=(h,s,l,a=1)=>`hsla(${h},${s}%,${l}%,${a})`;
+
+  // ---------------- Visual tuning ----------------
+  const GRAVITY = 0.030;      // per ms
+  const DRAG_AIR = 0.992;     // per ms exponent
+  const FADE_BG = 0.16;       // 0..1 (smaller = longer trails)
+
+  // ---------------- Stars background ----------------
+  const stars = Array.from({length: 160}, () => ({
+    x: Math.random()*innerWidth,
+    y: Math.random()*innerHeight,
+    r: Math.random()*1.4+0.2,
+    a: Math.random()*0.65+0.15,
+    tw: Math.random()*0.7+0.15
+  }));
+
+  function drawBackground(dt){
+    // motion blur / persistence
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = `rgba(5,6,18,${FADE_BG})`;
+    ctx.fillRect(0,0,innerWidth,innerHeight);
+
+    // subtle vignette
+    const g = ctx.createRadialGradient(innerWidth*0.5, innerHeight*0.45, 10, innerWidth*0.5, innerHeight*0.45, Math.max(innerWidth,innerHeight)*0.8);
+    g.addColorStop(0, "rgba(0,0,0,0)");
+    g.addColorStop(1, "rgba(0,0,0,0.35)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,innerWidth,innerHeight);
+
+    // stars
+    for (const s of stars){
+      s.a += (Math.random()-0.5)*s.tw*0.02*dt;
+      s.a = clamp(s.a, 0.10, 0.85);
+      ctx.globalAlpha = s.a;
+      ctx.fillStyle = "rgba(255,255,255,1)";
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------------- Entities ----------------
+  const rockets = [];
+  const sparks  = [];
+  const gifts   = [];
+  let giftsCount = 0;
+
+  function pickEmoji(){
+    const list=["🎁","🍬","⭐","🧸","🍭","🎈"];
+    return list[(Math.random()*list.length)|0];
+  }
+
+  class Rocket {
+    constructor(tx, ty){
+      // launch from bottom with slight random offset
+      this.x = innerWidth*0.5 + rand(-innerWidth*0.18, innerWidth*0.18);
+      this.y = innerHeight + 12;
+
+      // target
+      this.tx = tx;
+      this.ty = ty;
+
+      // initial velocity: strong upward + steer toward target
+      const dx = (tx - this.x);
+      const dy = (ty - this.y);
+      const dist = Math.max(120, Math.hypot(dx,dy));
+      const base = rand(8.8, 11.4);
+
+      this.vx = (dx / dist) * rand(2.0, 3.2);
+      this.vy = -base;
+
+      this.hue = rand(0,360);
+      this.life = 0;
+      this.maxLife = 1800;
+
+      this.trail = [];
+      this.smoke  = [];
+    }
+
+    update(dt){
+      this.life += dt;
+
+      // steer gently toward target (gives “aimed rocket” feel)
+      const steer = 0.0009 * dt;
+      this.vx = lerp(this.vx, (this.tx - this.x) * 0.004, steer);
+      // gravity
+      this.vy += GRAVITY * dt;
+
+      // move
+      this.x += this.vx * dt;
+      this.y += this.vy * dt;
+
+      // trail points
+      this.trail.push({x:this.x,y:this.y});
+      if (this.trail.length > 34) this.trail.shift();
+
+      // sparks from rocket tail
+      if (Math.random() < 0.85){
+        for (let i=0;i<2;i++){
+          sparks.push(new Spark(this.x, this.y, this.hue, true));
+        }
+      }
+
+      // explode when near apex or near target y
+      const nearApex = this.vy > -1.2;
+      const nearTarget = (this.y <= this.ty + 18);
+      const tooOld = this.life > this.maxLife;
+
+      if (nearApex || nearTarget || tooOld){
+        explode(this.x, this.y, this.hue);
+        return false;
+      }
+      return true;
+    }
+
+    draw(){
+      // additive for bright trail
+      ctx.globalCompositeOperation = "lighter";
+
+      // draw trail as glowing line
+      if (this.trail.length > 2){
+        ctx.beginPath();
+        for (let i=0;i<this.trail.length;i++){
+          const p = this.trail[i];
+          if (i===0) ctx.moveTo(p.x,p.y);
+          else ctx.lineTo(p.x,p.y);
+        }
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = hsla(this.hue, 95, 65, 0.35);
+        ctx.stroke();
+
+        // inner brighter core
+        ctx.lineWidth = 1.0;
+        ctx.strokeStyle = hsla(this.hue, 95, 75, 0.55);
+        ctx.stroke();
+      }
+
+      // rocket head glow
+      ctx.globalAlpha = 1;
+      const r = 2.2;
+      // glow
+      ctx.fillStyle = hsla(this.hue, 95, 65, 0.35);
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, 10, 0, TAU);
+      ctx.fill();
+      // core
+      ctx.fillStyle = "rgba(255,255,255,.95)";
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, r, 0, TAU);
+      ctx.fill();
+
+      ctx.globalCompositeOperation = "source-over";
+    }
+  }
+
+  class Spark {
+    constructor(x,y,hue,tailFromRocket=false){
+      this.x=x; this.y=y;
+      const a = rand(0,TAU);
+      const sp = tailFromRocket ? rand(0.4,1.8) : rand(1.6,5.8);
+      this.vx = Math.cos(a)*sp + (tailFromRocket ? rand(-0.35,0.35) : 0);
+      this.vy = Math.sin(a)*sp + (tailFromRocket ? rand(1.4,2.6) : 0);
+      this.hue = hue + rand(-18,18);
+      this.life=0;
+      this.maxLife = tailFromRocket ? rand(260,520) : rand(900,1600);
+      this.size = tailFromRocket ? rand(0.8,1.6) : rand(1.2,2.4);
+      this.drag = tailFromRocket ? rand(0.985,0.992) : rand(0.990,0.996);
+      this.glitter = !tailFromRocket && Math.random() < 0.28;
+      this.toGift = !tailFromRocket && Math.random() < 0.10;
+      this.giftMade = false;
+    }
+
+    update(dt){
+      this.life += dt;
+
+      // air drag
+      const dragPow = Math.pow(this.drag, dt);
+      this.vx *= dragPow;
+      this.vy *= dragPow;
+
+      // gravity
+      this.vy += GRAVITY * dt;
+
+      this.x += this.vx * dt;
+      this.y += this.vy * dt;
+
+      // convert to gift while falling
+      if (this.toGift && !this.giftMade && this.life > this.maxLife*0.38 && this.vy > 0.6){
+        this.giftMade = true;
+        gifts.push(new Gift(this.x, this.y, this.vx, this.vy, this.hue));
+        giftsCount++;
+        stat.textContent = `Gifts: ${giftsCount}`;
+        this.life = this.maxLife + 1;
+      }
+
+      return this.life < this.maxLife;
+    }
+
+    draw(){
+      const t = this.life/this.maxLife;
+      const a = (1 - t);
+
+      ctx.globalCompositeOperation = "lighter";
+      // glow
+      ctx.globalAlpha = a*0.20;
+      ctx.fillStyle = hsla(this.hue, 95, 60, 1);
+      ctx.beginPath();
+      ctx.arc(this.x,this.y, this.size*6.2, 0, TAU);
+      ctx.fill();
+
+      // core
+      ctx.globalAlpha = a*0.95;
+      ctx.fillStyle = hsla(this.hue, 95, 70, 1);
+      ctx.beginPath();
+      ctx.arc(this.x,this.y, this.size, 0, TAU);
+      ctx.fill();
+
+      // glitter flashes
+      if (this.glitter && Math.random() < 0.18){
+        ctx.globalAlpha = a*0.9;
+        ctx.fillStyle = "rgba(255,255,255,1)";
+        ctx.fillRect(this.x, this.y, 1.4, 1.4);
+      }
+
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+    }
+  }
+
+  class Gift{
+    constructor(x,y,vx,vy,hue){
+      this.x=x; this.y=y;
+      this.vx=vx*0.18;
+      this.vy=vy*0.45;
+      this.rot=rand(-0.35,0.35);
+      this.vrot=rand(-0.002,0.002);
+      this.size=rand(18,26);
+      this.emoji=pickEmoji();
+      this.hue=hue;
+
+      this.life=0;
+      this.maxLife=rand(2600,3800);
+      this.floorY = innerHeight - 26;
+      this.bounce = 0.55;
+      this.settled=false;
+    }
+    update(dt){
+      this.life += dt;
+      if (!this.settled){
+        this.vy += GRAVITY*dt*1.05;
+        this.x += this.vx*dt;
+        this.y += this.vy*dt;
+        this.rot += this.vrot*dt;
+
+        if (this.y > this.floorY){
+          this.y = this.floorY;
+          this.vy = -this.vy*this.bounce;
+          this.vx *= 0.86;
+          if (Math.abs(this.vy) < 0.65){
+            this.settled=true;
+            this.vx=this.vy=this.vrot=0;
+          }
+        }
+      }
+      return this.life < this.maxLife;
+    }
+    draw(){
+      const t = this.life/this.maxLife;
+      const fade = t < 0.86 ? 1 : (1 - (t-0.86)/0.14);
+
+      ctx.save();
+      ctx.translate(this.x,this.y);
+      ctx.rotate(this.rot);
+
+      // subtle glow behind gift
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.18*fade;
+      ctx.fillStyle = hsla(this.hue,95,60,1);
+      ctx.beginPath();
+      ctx.arc(0,0,this.size*0.7,0,TAU);
+      ctx.fill();
+
+      // emoji
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 1*fade;
+      ctx.font = `${this.size}px system-ui, Apple Color Emoji, Segoe UI Emoji`;
+      ctx.textAlign="center";
+      ctx.textBaseline="middle";
+      ctx.fillText(this.emoji,0,0);
+
+      ctx.restore();
+      ctx.globalAlpha=1;
+    }
+  }
+
+  // ---------------- Explosion patterns ----------------
+  function explode(x,y,hue){
+    // choose pattern
+    const willow = Math.random() < 0.45;
+    const n = willow ? 160 : 120;
+
+    // central flash
+    flash(x,y,hue);
+
+    for (let i=0;i<n;i++){
+      const s = new Spark(x,y,hue,false);
+
+      if (willow){
+        // willow: more downward velocity, longer life
+        const a = rand(0,TAU);
+        const sp = rand(1.0, 4.8);
+        s.vx = Math.cos(a)*sp*0.9;
+        s.vy = Math.sin(a)*sp*0.7 + rand(-0.3, 1.0); // bias downward
+        s.maxLife = rand(1300, 2100);
+        s.size = rand(1.1, 2.3);
+        s.drag = rand(0.992, 0.997);
+        s.glitter = Math.random() < 0.35;
+      } else {
+        // chrysanthemum: round burst, crisp
+        const a = (i/n)*TAU + rand(-0.04,0.04);
+        const sp = rand(2.8, 6.4);
+        s.vx = Math.cos(a)*sp;
+        s.vy = Math.sin(a)*sp;
+        s.maxLife = rand(1000, 1700);
+        s.size = rand(1.2, 2.4);
+        s.drag = rand(0.990, 0.996);
+        s.glitter = Math.random() < 0.25;
+      }
+
+      sparks.push(s);
+    }
+  }
+
+  const flashes=[];
+  function flash(x,y,hue){
+    flashes.push({x,y,hue,life:0,max:260,r:0});
+  }
+  function updateFlashes(dt){
+    for (let i=flashes.length-1;i>=0;i--){
+      const f=flashes[i];
+      f.life += dt;
+      f.r += 0.9*dt;
+      if (f.life>f.max) flashes.splice(i,1);
+    }
+  }
+  function drawFlashes(){
+    ctx.globalCompositeOperation="lighter";
+    for (const f of flashes){
+      const t=f.life/f.max;
+      ctx.globalAlpha=(1-t)*0.22;
+      ctx.fillStyle=hsla(f.hue,95,60,1);
+      ctx.beginPath();
+      ctx.arc(f.x,f.y, 26 + f.r*0.10, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha=1;
+    ctx.globalCompositeOperation="source-over";
+  }
+
+  // ---------------- Controls ----------------
+  function launch(tx,ty){
+    rockets.push(new Rocket(tx,ty));
+  }
+
+  canvas.addEventListener("pointerdown", (e)=>{
+    const r = canvas.getBoundingClientRect();
+    launch(e.clientX - r.left, e.clientY - r.top);
+  }, {passive:true});
+
+  let auto=true;
+  addEventListener("keydown",(e)=>{
+    if (e.code==="Space") auto=!auto;
+  });
+
+  // ---------------- Main loop ----------------
+  let last = performance.now();
+  let autoTimer = 0;
+
+  function frame(now){
+    const dt = clamp(now-last, 8, 34);
+    last = now;
+
+    drawBackground(dt);
+
+    // auto launch rhythm
+    if (auto){
+      autoTimer += dt;
+      if (autoTimer > rand(520, 820)){
+        autoTimer = 0;
+        launch(rand(innerWidth*0.15, innerWidth*0.85), rand(innerHeight*0.10, innerHeight*0.42));
+      }
+    }
+
+    // update
+    for (let i=rockets.length-1;i>=0;i--){
+      if (!rockets[i].update(dt)) rockets.splice(i,1);
+    }
+    for (let i=sparks.length-1;i>=0;i--){
+      if (!sparks[i].update(dt)) sparks.splice(i,1);
+    }
+    for (let i=gifts.length-1;i>=0;i--){
+      if (!gifts[i].update(dt)) gifts.splice(i,1);
+    }
+    updateFlashes(dt);
+
+    // draw (order)
+    drawFlashes();
+    for (const r of rockets) r.draw();
+    for (const s of sparks) s.draw();
+    for (const g of gifts) g.draw();
+
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
